@@ -299,7 +299,23 @@ impl WebsocketClient {
                     let tx = lock(&shared.streams).get(&message.subscription).cloned();
 
                     if let Some(tx) = tx {
-                        tx.send(message).await?;
+                        if let Err(mpsc::error::SendError(message)) = tx.send(message).await {
+                            // The consumer dropped its stream without calling `disconnect_stream`.
+                            // Remove the subscription, so that its notifications aren't sent into
+                            // a closed channel for the rest of the connection. Only remove it if it
+                            // still maps to this channel.
+                            let mut streams = lock(&shared.streams);
+                            if streams
+                                .get(&message.subscription)
+                                .is_some_and(|current| current.same_channel(&tx))
+                            {
+                                streams.remove(&message.subscription);
+                            }
+                            log::debug!(
+                                "Stream of subscription ID {} was dropped, removed the subscription",
+                                message.subscription
+                            );
+                        }
                     } else {
                         log::error!(
                             "Notification for unknown stream ID: {}",
@@ -411,7 +427,9 @@ impl Client for WebsocketClient {
             log::debug!("Closing stream of subscription ID: {}", id);
             drop(tx);
         } else {
-            log::error!("Unknown subscription ID: {}", id);
+            // Not an error: the reader task removes a subscription by itself once its stream was
+            // dropped.
+            log::debug!("Unknown subscription ID: {}", id);
         }
 
         Ok(())
@@ -440,5 +458,54 @@ impl Client for WebsocketClient {
 impl Drop for WebsocketClient {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn notification(subscription: u64) -> Message {
+        Message::text(
+            json!({
+                "jsonrpc": "2.0",
+                "method": "notification",
+                "params": { "subscription": subscription, "result": 42 },
+            })
+            .to_string(),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_dropped_stream_is_removed_on_its_next_notification() {
+        let shared = SharedConnectionState::new();
+        let id = SubscriptionId::from(1u64);
+        let (tx, rx) = mpsc::channel(16);
+        lock(&shared.streams).insert(id.clone(), tx);
+
+        // The consumer drops its stream without calling `disconnect_stream`.
+        drop(rx);
+
+        WebsocketClient::handle_websocket_message(&shared, notification(1))
+            .await
+            .expect("a notification for a dropped stream is not an error");
+        assert!(!lock(&shared.streams).contains_key(&id));
+    }
+
+    #[tokio::test]
+    async fn a_live_stream_still_receives_its_notifications() {
+        let shared = SharedConnectionState::new();
+        let id = SubscriptionId::from(1u64);
+        let (tx, mut rx) = mpsc::channel(16);
+        lock(&shared.streams).insert(id.clone(), tx);
+
+        WebsocketClient::handle_websocket_message(&shared, notification(1))
+            .await
+            .unwrap();
+
+        assert_eq!(rx.recv().await.unwrap().result, json!(42));
+        assert!(lock(&shared.streams).contains_key(&id));
     }
 }
