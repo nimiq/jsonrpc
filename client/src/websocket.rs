@@ -11,6 +11,7 @@ use std::{
 use async_trait::async_trait;
 use base64::Engine;
 use futures::{
+    future::FutureExt,
     sink::SinkExt,
     stream::{self, BoxStream, SplitSink, StreamExt},
 };
@@ -423,17 +424,22 @@ impl Client for WebsocketClient {
         // full write buffer, and pending requests and streams must not hang on that.
         self.shutdown();
 
-        // Try to send the close message
-        // We don't do anything if it fails
-        let _ = self
-            .sender
-            .write()
-            .await
-            .send(Message::Close(Some(CloseFrame {
-                code: CloseCode::Normal,
-                reason: "".into(),
-            })))
-            .await;
+        // The close frame is best effort, and sending it must not block: a `send_request` whose
+        // send is stalled on a peer that doesn't read holds the sink lock, and the frame itself
+        // would stall on the same full write buffer. The connection is torn down already, so if
+        // the frame can't go out right away, it is skipped.
+        match self.sender.try_write() {
+            Ok(mut sender) => {
+                let close_frame = Message::Close(Some(CloseFrame {
+                    code: CloseCode::Normal,
+                    reason: "".into(),
+                }));
+                if sender.send(close_frame).now_or_never().is_none() {
+                    log::debug!("Not sending the close frame: the write buffer is full");
+                }
+            }
+            Err(_) => log::debug!("Not sending the close frame: a request is being sent"),
+        }
     }
 }
 

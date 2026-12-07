@@ -283,3 +283,38 @@ async fn dropping_the_client_releases_the_connection() {
     assert_eq!(bounded(stream.next()).await, None);
     bounded(released_rx).await.unwrap();
 }
+
+/// A peer that is alive but doesn't read lets the socket's write buffer fill up. A request whose
+/// send is stalled on that holds the sink, and `close()` must return anyway instead of waiting
+/// to send its close frame.
+#[tokio::test(flavor = "multi_thread")]
+async fn close_returns_while_a_request_is_stalled_on_a_full_write_buffer() {
+    let url = serve(|ws| async move {
+        // Keep the connection open, but never read from it.
+        let _ws = ws;
+        std::future::pending::<()>().await;
+    })
+    .await;
+
+    let client = Arc::new(WebsocketClient::with_url(url).await.unwrap());
+
+    // More than the socket buffers of both ends hold on Linux. (Loopback buffers on Windows can
+    // take it all, and there the send doesn't stall.)
+    let stalled = tokio::spawn({
+        let client = Arc::clone(&client);
+        async move {
+            let params = "x".repeat(16 * 1024 * 1024);
+            client.send_request::<_, u64>("stalled", &params).await
+        }
+    });
+
+    // The sleep only affects how reliably a regression is detected: `close()` must return no
+    // matter how far the stalled send got.
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    assert!(!stalled.is_finished(), "the request was expected to stall");
+
+    bounded(client.close()).await;
+    assert!(client.is_closed());
+
+    stalled.abort();
+}
